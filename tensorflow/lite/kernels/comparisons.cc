@@ -83,17 +83,6 @@ TfLiteStatus ComparisonPrepareStringAllowed(TfLiteContext* context,
   return ComparisonPrepareCommon(context, node, true);
 }
 
-void QuantizeMultiplier(double double_multiplier, int32_t* quantized_multiplier,
-                        int* left_shift) {
-  if (double_multiplier < 1.0) {
-    QuantizeMultiplierSmallerThanOneExp(double_multiplier, quantized_multiplier,
-                                        left_shift);
-  } else {
-    QuantizeMultiplierGreaterThanOne(double_multiplier, quantized_multiplier,
-                                     left_shift);
-  }
-}
-
 template <typename input_dtype, typename OpName>
 void ComparisonQuantized(const TfLiteTensor* input1, const TfLiteTensor* input2,
                          TfLiteTensor* output, bool requires_broadcast) {
@@ -101,16 +90,18 @@ void ComparisonQuantized(const TfLiteTensor* input1, const TfLiteTensor* input2,
       input1->type == kTfLiteInt16) {
     auto input1_offset = -input1->params.zero_point;
     auto input2_offset = -input2->params.zero_point;
-    int left_shift = 8;
+    // Rescale relative to the larger input scale so that both multipliers stay
+    // strictly below 1 (required by
+    // MultiplyByQuantizedMultiplierSmallerThanOneExp) and adjacent quantized
+    // values stay distinct regardless of the absolute scale. The offset input
+    // fits in 9 signed bits for 8-bit types (17 for int16), so shifting by 20
+    // (14 for int16) cannot overflow int32.
+    const int left_shift = (input1->type == kTfLiteInt16) ? 14 : 20;
     double input1_scale = input1->params.scale;
     double input2_scale = input2->params.scale;
-    if (input1->type == kTfLiteInt16) {
-      // Rescale relative to the larger input scale so that adjacent int16
-      // values stay distinct regardless of the absolute scale. The offset
-      // input fits in 17 signed bits, so shifting by 14 cannot overflow.
-      left_shift = 14;
-      const double twice_max_input_scale =
-          2 * std::max(input1_scale, input2_scale);
+    const double twice_max_input_scale =
+        2 * std::max(input1_scale, input2_scale);
+    if (twice_max_input_scale > 0) {
       input1_scale /= twice_max_input_scale;
       input2_scale /= twice_max_input_scale;
     }
@@ -119,8 +110,10 @@ void ComparisonQuantized(const TfLiteTensor* input1, const TfLiteTensor* input2,
     int32 input2_multiplier;
     int input1_shift;
     int input2_shift;
-    QuantizeMultiplier(input1_scale, &input1_multiplier, &input1_shift);
-    QuantizeMultiplier(input2_scale, &input2_multiplier, &input2_shift);
+    QuantizeMultiplierSmallerThanOneExp(input1_scale, &input1_multiplier,
+                                        &input1_shift);
+    QuantizeMultiplierSmallerThanOneExp(input2_scale, &input2_multiplier,
+                                        &input2_shift);
 
     ComparisonParams op_params;
     op_params.left_shift = left_shift;
